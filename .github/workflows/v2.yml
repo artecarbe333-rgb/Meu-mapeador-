@@ -1,0 +1,736 @@
+name: Gerar Mapeador 2
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: actions/cache@v4
+        with:
+          path: chave.jks
+          key: chave-do-app
+      - name: Criar chave
+        run: |
+          [ -f chave.jks ] || keytool -genkeypair -keystore chave.jks -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname CN=MeuMapeador
+      - name: Criar o projeto
+        run: |
+          mkdir -p src/main/java/com/meumapeador src/main/jniLibs/arm64-v8a
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MeuMapeador"
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.meumapeador'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.meumapeador'
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 2
+                  versionName '0.2'
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file('chave.jks')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+              packaging { jniLibs { useLegacyPackaging true } }
+          }
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+              <application
+                  android:label="Meu Mapeador"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+          cat > grab.c <<'EOF'
+          #include <fcntl.h>
+          #include <linux/input.h>
+          #include <poll.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <unistd.h>
+
+          #define BIT(a, n) ((a)[(n) / 8] & (1 << ((n) % 8)))
+
+          int main(void) {
+              struct pollfd p[65];
+              int n = 1;
+              setvbuf(stdout, NULL, _IOLBF, 0);
+              p[0].fd = 0;
+              p[0].events = POLLIN;
+              for (int i = 0; i < 64; i++) {
+                  char path[32];
+                  unsigned char key[KEY_MAX / 8 + 1], rel[REL_MAX / 8 + 1], abs[ABS_MAX / 8 + 1];
+                  memset(key, 0, sizeof key);
+                  memset(rel, 0, sizeof rel);
+                  memset(abs, 0, sizeof abs);
+                  snprintf(path, sizeof path, "/dev/input/event%d", i);
+                  int fd = open(path, O_RDONLY);
+                  if (fd < 0) continue;
+                  ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key);
+                  ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
+                  ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
+                  if (!BIT(abs, ABS_MT_POSITION_X) && (BIT(key, KEY_W) || BIT(rel, REL_X))) {
+                      p[n].fd = fd;
+                      p[n].events = POLLIN;
+                      n++;
+                  } else {
+                      close(fd);
+                  }
+              }
+              printf("D %d 0\n", n - 1);
+              while (poll(p, n, -1) > 0) {
+                  if (p[0].revents) {
+                      char c;
+                      if (read(0, &c, 1) <= 0) return 0;
+                      for (int i = 1; i < n; i++)
+                          if (ioctl(p[i].fd, EVIOCGRAB, c == '1' ? 1 : 0) < 0 && c == '1')
+                              printf("F 0 0\n");
+                  }
+                  for (int i = 1; i < n; i++) {
+                      if (p[i].revents & (POLLERR | POLLHUP)) {
+                          p[i].fd = -1;
+                      } else if (p[i].revents & POLLIN) {
+                          struct input_event e;
+                          if (read(p[i].fd, &e, sizeof e) == sizeof e
+                                  && (e.type == EV_KEY || e.type == EV_REL || e.type == EV_SYN))
+                              printf("%d %d %d\n", e.type, e.code, e.value);
+                      }
+                  }
+              }
+              return 0;
+          }
+          EOF
+      - name: Criar a tela
+        run: |
+          mkdir -p src/main/java/com/meumapeador src/main/jniLibs/arm64-v8a
+          cat > src/main/java/com/meumapeador/MainActivity.java <<'EOF'
+          package com.meumapeador;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+              private final List<float[]> marks = new ArrayList<>();
+              private SharedPreferences prefs;
+              private Board board;
+              private LinearLayout menu;
+              private TextView info;
+              private SeekBar barX, barY;
+              private IBinder service;
+              private String pending;
+              private int pendingCode;
+              private boolean waiting;
+
+              private final ServiceConnection connection = new ServiceConnection() {
+                  public void onServiceConnected(ComponentName n, IBinder binder) {
+                      service = binder;
+                      send(pendingCode, pending);
+                  }
+                  public void onServiceDisconnected(ComponentName n) {
+                      service = null;
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  getWindow().setAttributes(lp);
+                  prefs = getSharedPreferences("mapa", MODE_PRIVATE);
+
+                  FrameLayout root = new FrameLayout(this);
+                  board = new Board(this);
+                  root.addView(board);
+                  menu = new LinearLayout(this);
+                  menu.setOrientation(LinearLayout.VERTICAL);
+                  menu.setBackgroundColor(0xCC000000);
+                  info = new TextView(this);
+                  info.setTextColor(Color.WHITE);
+                  info.setText("Alt esquerdo liga e desliga o modo jogo");
+
+                  LinearLayout row = new LinearLayout(this);
+                  button(row, "Print", () -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("image/*");
+                      startActivityForResult(i, 1);
+                  });
+                  button(row, "+ Botao", () -> {
+                      waiting = true;
+                      info.setText("Aperte a tecla ou o botao do mouse");
+                  });
+                  button(row, "Apagar ultimo", () -> {
+                      if (marks.size() > 2) marks.remove(marks.size() - 1);
+                      save();
+                  });
+                  button(row, "LIGAR", this::turnOn);
+                  button(row, "Desligar", () -> call(2, null));
+                  button(row, "Status", () -> call(3, null));
+                  button(row, "Mover menu", () -> {
+                      FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) menu.getLayoutParams();
+                      p.gravity = p.gravity == Gravity.TOP ? Gravity.BOTTOM : Gravity.TOP;
+                      menu.setLayoutParams(p);
+                  });
+                  HorizontalScrollView scroll = new HorizontalScrollView(this);
+                  scroll.addView(row);
+                  menu.addView(scroll);
+                  barX = bar("Sensibilidade X", "x");
+                  barY = bar("Sensibilidade Y", "y");
+                  menu.addView(info);
+                  root.addView(menu, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+                  setContentView(root);
+                  load();
+              }
+
+              private void button(LinearLayout row, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setFocusable(false);
+                  b.setOnClickListener(v -> action.run());
+                  row.addView(b);
+              }
+
+              private SeekBar bar(String name, String key) {
+                  LinearLayout row = new LinearLayout(this);
+                  TextView label = new TextView(this);
+                  label.setTextColor(Color.WHITE);
+                  SeekBar s = new SeekBar(this);
+                  s.setFocusable(false);
+                  s.setMax(99);
+                  s.setProgress(prefs.getInt(key, 19));
+                  label.setText(name + ": " + (s.getProgress() + 1));
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar bar, int v, boolean user) {
+                          label.setText(name + ": " + (v + 1));
+                          prefs.edit().putInt(key, v).apply();
+                      }
+                      public void onStartTrackingTouch(SeekBar bar) { }
+                      public void onStopTrackingTouch(SeekBar bar) {
+                          info.setText("Toque em LIGAR para aplicar");
+                      }
+                  });
+                  row.addView(label, new LinearLayout.LayoutParams(360, -2));
+                  row.addView(s, new LinearLayout.LayoutParams(0, -2, 1));
+                  menu.addView(row);
+                  return s;
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) {
+                      getWindow().getDecorView().setSystemUiVisibility(
+                              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              | View.SYSTEM_UI_FLAG_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                              | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (result != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  getContentResolver().takePersistableUriPermission(
+                          uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  prefs.edit().putString("img", uri.toString()).apply();
+                  image(uri.toString());
+              }
+
+              private void image(String uri) {
+                  try (java.io.InputStream in = getContentResolver().openInputStream(Uri.parse(uri))) {
+                      board.picture = BitmapFactory.decodeStream(in);
+                      board.invalidate();
+                  } catch (Exception e) {
+                      info.setText("Nao consegui abrir o print");
+                  }
+              }
+
+              private void load() {
+                  for (String m : prefs.getString("marks", "-1,300,500;-2,1100,360").split(";")) {
+                      String[] a = m.split(",");
+                      marks.add(new float[] { Float.parseFloat(a[0]), Float.parseFloat(a[1]),
+                              Float.parseFloat(a[2]) });
+                  }
+                  String uri = prefs.getString("img", null);
+                  if (uri != null) image(uri);
+              }
+
+              private void save() {
+                  StringBuilder s = new StringBuilder();
+                  for (float[] m : marks) {
+                      if (s.length() > 0) s.append(';');
+                      s.append((int) m[0]).append(',').append(m[1]).append(',').append(m[2]);
+                  }
+                  prefs.edit().putString("marks", s.toString()).apply();
+                  board.invalidate();
+              }
+
+              private void add(int code) {
+                  waiting = false;
+                  if (code == 56 || code == 17 || code == 30 || code == 31 || code == 32) {
+                      info.setText("Essa tecla ja esta em uso (WASD ou Alt)");
+                      return;
+                  }
+                  marks.removeIf(m -> (int) m[0] == code);
+                  marks.add(new float[] { code, board.getWidth() / 2f, board.getHeight() / 2f });
+                  info.setText("Arraste o circulo para cima do botao do jogo");
+                  save();
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (waiting) {
+                      if (e.getAction() == KeyEvent.ACTION_DOWN && e.getScanCode() > 0
+                              && !e.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                          add(e.getScanCode());
+                      }
+                      return true;
+                  }
+                  return super.dispatchKeyEvent(e);
+              }
+
+              private boolean mouse(MotionEvent e) {
+                  if (!waiting || !e.isFromSource(InputDevice.SOURCE_MOUSE)) return false;
+                  int b = e.getButtonState();
+                  if ((b & MotionEvent.BUTTON_PRIMARY) != 0) add(272);
+                  else if ((b & MotionEvent.BUTTON_SECONDARY) != 0) add(273);
+                  else if ((b & MotionEvent.BUTTON_TERTIARY) != 0) add(274);
+                  else if ((b & MotionEvent.BUTTON_BACK) != 0) add(275);
+                  else if ((b & MotionEvent.BUTTON_FORWARD) != 0) add(276);
+                  return true;
+              }
+
+              @Override
+              public boolean dispatchTouchEvent(MotionEvent e) {
+                  return mouse(e) || super.dispatchTouchEvent(e);
+              }
+
+              @Override
+              public boolean dispatchGenericMotionEvent(MotionEvent e) {
+                  return mouse(e) || super.dispatchGenericMotionEvent(e);
+              }
+
+              private void turnOn() {
+                  int[] at = new int[2];
+                  board.getLocationOnScreen(at);
+                  StringBuilder s = new StringBuilder();
+                  s.append(board.getWidth()).append(',').append(board.getHeight()).append(',')
+                          .append((barX.getProgress() + 1) / 20f).append(',')
+                          .append((barY.getProgress() + 1) / 20f);
+                  for (float[] m : marks) {
+                      s.append(';');
+                      if (m[0] > 0) s.append((int) m[0]).append(',');
+                      s.append(m[1] + at[0]).append(',').append(m[2] + at[1]);
+                  }
+                  call(1, s.toString());
+              }
+
+              private void call(int code, String config) {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          info.setText("Abra o Shizuku e toque em Iniciar");
+                          return;
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          Shizuku.requestPermission(1);
+                          info.setText("Permita no Shizuku e toque de novo");
+                          return;
+                      }
+                      if (service != null && service.pingBinder()) {
+                          send(code, config);
+                          return;
+                      }
+                      pendingCode = code;
+                      pending = config;
+                      info.setText("Conectando...");
+                      Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
+                              new ComponentName(getPackageName(), Mapper.class.getName()))
+                              .daemon(true).processNameSuffix("mapper").version(2).debuggable(true);
+                      Shizuku.bindUserService(args, connection);
+                  } catch (Exception e) {
+                      info.setText("Erro: " + e);
+                  }
+              }
+
+              private void send(int code, String config) {
+                  Parcel data = Parcel.obtain();
+                  Parcel reply = Parcel.obtain();
+                  try {
+                      if (code == 1) {
+                          data.writeString(config);
+                          data.writeString(getApplicationInfo().nativeLibraryDir + "/libgrab.so");
+                      }
+                      service.transact(code, data, reply, 0);
+                      info.setText(reply.readString() + "  |  Alt esquerdo = modo jogo");
+                  } catch (Exception e) {
+                      info.setText("Erro: " + e);
+                  } finally {
+                      data.recycle();
+                      reply.recycle();
+                  }
+              }
+
+              private static String label(int scan) {
+                  if (scan >= 2 && scan <= 11) return "1234567890".substring(scan - 2, scan - 1);
+                  if (scan >= 16 && scan <= 25) return "QWERTYUIOP".substring(scan - 16, scan - 15);
+                  if (scan >= 30 && scan <= 38) return "ASDFGHJKL".substring(scan - 30, scan - 29);
+                  if (scan >= 44 && scan <= 50) return "ZXCVBNM".substring(scan - 44, scan - 43);
+                  if (scan == 57) return "ESPACO";
+                  if (scan == 42) return "SHIFT";
+                  if (scan == 29) return "CTRL";
+                  if (scan == 15) return "TAB";
+                  if (scan >= 272 && scan <= 276) return "M" + (scan - 271);
+                  return "T" + scan;
+              }
+
+              private class Board extends View {
+                  Bitmap picture;
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private float[] dragged;
+
+                  Board(Context c) { super(c); }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      c.drawColor(0xFF202020);
+                      if (picture != null) {
+                          c.drawBitmap(picture, null, new Rect(0, 0, getWidth(), getHeight()), null);
+                      }
+                      paint.setTextAlign(Paint.Align.CENTER);
+                      paint.setTextSize(30);
+                      for (float[] m : marks) {
+                          int code = (int) m[0];
+                          String name = code == -1 ? "WASD" : code == -2 ? "MIRA" : label(code);
+                          paint.setColor(0x99FF6600);
+                          c.drawCircle(m[1], m[2], code < 0 ? 80 : 45, paint);
+                          paint.setColor(Color.WHITE);
+                          c.drawText(name, m[1], m[2] + 10, paint);
+                      }
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          dragged = null;
+                          for (float[] m : marks) {
+                              if (Math.hypot(e.getX() - m[1], e.getY() - m[2]) < 80) dragged = m;
+                          }
+                      } else if (e.getAction() == MotionEvent.ACTION_MOVE && dragged != null) {
+                          dragged[1] = e.getX();
+                          dragged[2] = e.getY();
+                          invalidate();
+                      } else if (e.getAction() == MotionEvent.ACTION_UP && dragged != null) {
+                          save();
+                      }
+                      return true;
+                  }
+              }
+          }
+          EOF
+      - name: Criar o mapeador
+        run: |
+          mkdir -p src/main/java/com/meumapeador src/main/jniLibs/arm64-v8a
+          cat > src/main/java/com/meumapeador/Mapper.java <<'EOF'
+          package com.meumapeador;
+
+          import android.os.*;
+          import android.view.*;
+          import java.io.*;
+          import java.lang.Process;
+          import java.lang.reflect.Method;
+          import java.util.*;
+          import java.util.concurrent.TimeUnit;
+
+          public class Mapper extends Binder {
+              private Process helper;
+              private volatile String status = "Parado";
+              private Object input;
+              private Method inject;
+
+              private static class Session {
+                  final Map<Integer, float[]> fingers = new LinkedHashMap<>();
+                  final Map<Integer, float[]> buttons = new HashMap<>();
+                  final Set<Integer> held = new HashSet<>();
+                  float w, h, sx, sy, jx, jy, ax, ay, dx, dy;
+                  boolean game;
+                  long downTime;
+              }
+
+              public Mapper() { }
+
+              @Override
+              protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                      throws RemoteException {
+                  if (code == 16777115) {
+                      stop();
+                      System.exit(0);
+                  }
+                  if (code < 1 || code > 3) return super.onTransact(code, data, reply, flags);
+                  if (code == 1) start(data.readString(), data.readString());
+                  if (code == 2) stop();
+                  if (reply != null) reply.writeString(status);
+                  return true;
+              }
+
+              private synchronized void stop() {
+                  if (helper != null) {
+                      try { helper.getOutputStream().close(); } catch (IOException ignored) { }
+                      try { helper.waitFor(1, TimeUnit.SECONDS); }
+                      catch (InterruptedException ignored) { }
+                      helper.destroy();
+                      helper = null;
+                  }
+                  status = "Parado";
+              }
+
+              private synchronized void start(String config, String lib) {
+                  stop();
+                  try {
+                      Class<?> sm = Class.forName("android.os.ServiceManager");
+                      IBinder b = (IBinder) sm.getMethod("getService", String.class).invoke(null, "input");
+                      input = Class.forName("android.hardware.input.IInputManager$Stub")
+                              .getMethod("asInterface", IBinder.class).invoke(null, b);
+                      inject = input.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+
+                      Session s = new Session();
+                      String[] parts = config.split(";");
+                      float[] head = nums(parts[0]);
+                      s.w = head[0]; s.h = head[1]; s.sx = head[2]; s.sy = head[3];
+                      s.jx = nums(parts[1])[0]; s.jy = nums(parts[1])[1];
+                      s.ax = nums(parts[2])[0]; s.ay = nums(parts[2])[1];
+                      for (int i = 3; i < parts.length; i++) {
+                          float[] v = nums(parts[i]);
+                          s.buttons.put((int) v[0], new float[] { v[1], v[2] });
+                      }
+                      Process p = new ProcessBuilder(lib).start();
+                      helper = p;
+                      status = "Ligado";
+                      new Thread(() -> read(p, s)).start();
+                  } catch (Exception e) {
+                      status = "Erro: " + e;
+                  }
+              }
+
+              private static float[] nums(String s) {
+                  String[] a = s.split(",");
+                  float[] r = new float[a.length];
+                  for (int i = 0; i < a.length; i++) r[i] = Float.parseFloat(a[i]);
+                  return r;
+              }
+
+              private void read(Process p, Session s) {
+                  try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                      String line;
+                      while ((line = in.readLine()) != null) {
+                          String[] a = line.split(" ");
+                          if (a[0].equals("D")) {
+                              status = "Ligado. Aparelhos lidos: " + a[1];
+                          } else if (a[0].equals("F")) {
+                              status = "Aviso: o Android nao deixou travar o mouse/teclado";
+                          } else {
+                              event(p, s, Integer.parseInt(a[0]), Integer.parseInt(a[1]),
+                                      Integer.parseInt(a[2]));
+                          }
+                      }
+                  } catch (Exception e) {
+                      status = "Erro: " + e;
+                  }
+                  releaseAll(s);
+              }
+
+              private void event(Process p, Session s, int type, int code, int value) throws IOException {
+                  if (type == 1 && code == 56) {
+                      if (value != 0) return;
+                      s.game = !s.game;
+                      p.getOutputStream().write(s.game ? '1' : '0');
+                      p.getOutputStream().flush();
+                      if (!s.game) releaseAll(s);
+                      return;
+                  }
+                  if (!s.game) return;
+                  if (type == 2) {
+                      if (code == 0) s.dx += value;
+                      if (code == 1) s.dy += value;
+                  } else if (type == 0) {
+                      if (s.dx != 0 || s.dy != 0) aim(s);
+                  } else if (type == 1 && value != 2) {
+                      if (value == 1) s.held.add(code); else s.held.remove(code);
+                      if (code == 17 || code == 30 || code == 31 || code == 32) {
+                          joystick(s);
+                      } else if (s.buttons.containsKey(code)) {
+                          float[] at = s.buttons.get(code);
+                          if (value == 1) down(s, 100 + code, at[0], at[1]);
+                          else up(s, 100 + code);
+                      }
+                  }
+              }
+
+              private void joystick(Session s) {
+                  float x = (s.held.contains(32) ? 1 : 0) - (s.held.contains(30) ? 1 : 0);
+                  float y = (s.held.contains(31) ? 1 : 0) - (s.held.contains(17) ? 1 : 0);
+                  if (x == 0 && y == 0) {
+                      up(s, 1);
+                      return;
+                  }
+                  float r = s.h * 0.18f;
+                  if (!s.fingers.containsKey(1)) down(s, 1, s.jx, s.jy);
+                  move(s, 1, s.jx + x * r, s.jy + y * r);
+              }
+
+              private void aim(Session s) {
+                  if (!s.fingers.containsKey(2)) down(s, 2, s.ax, s.ay);
+                  float[] f = s.fingers.get(2);
+                  if (f == null) return;
+                  float x = f[0] + s.dx * s.sx;
+                  float y = f[1] + s.dy * s.sy;
+                  if (Math.abs(x - s.ax) > s.w * 0.2f || Math.abs(y - s.ay) > s.h * 0.3f) {
+                      up(s, 2);
+                      down(s, 2, s.ax, s.ay);
+                      x = s.ax + s.dx * s.sx;
+                      y = s.ay + s.dy * s.sy;
+                  }
+                  move(s, 2, x, y);
+                  s.dx = 0;
+                  s.dy = 0;
+              }
+
+              private void down(Session s, int id, float x, float y) {
+                  if (s.fingers.containsKey(id) || s.fingers.size() >= 10) return;
+                  boolean first = s.fingers.isEmpty();
+                  if (first) s.downTime = SystemClock.uptimeMillis();
+                  int slot = 0;
+                  while (used(s, slot)) slot++;
+                  s.fingers.put(id, new float[] { x, y, slot });
+                  int index = s.fingers.size() - 1;
+                  send(s, first ? MotionEvent.ACTION_DOWN
+                          : MotionEvent.ACTION_POINTER_DOWN | (index << 8));
+              }
+
+              private boolean used(Session s, int slot) {
+                  for (float[] f : s.fingers.values()) if ((int) f[2] == slot) return true;
+                  return false;
+              }
+
+              private void move(Session s, int id, float x, float y) {
+                  float[] f = s.fingers.get(id);
+                  if (f == null) return;
+                  f[0] = x;
+                  f[1] = y;
+                  send(s, MotionEvent.ACTION_MOVE);
+              }
+
+              private void up(Session s, int id) {
+                  if (!s.fingers.containsKey(id)) return;
+                  int index = new ArrayList<>(s.fingers.keySet()).indexOf(id);
+                  send(s, s.fingers.size() == 1 ? MotionEvent.ACTION_UP
+                          : MotionEvent.ACTION_POINTER_UP | (index << 8));
+                  s.fingers.remove(id);
+              }
+
+              private void releaseAll(Session s) {
+                  for (Integer id : new ArrayList<>(s.fingers.keySet())) up(s, id);
+                  s.held.clear();
+                  s.dx = 0;
+                  s.dy = 0;
+              }
+
+              private void send(Session s, int action) {
+                  int n = s.fingers.size();
+                  MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[n];
+                  MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[n];
+                  int i = 0;
+                  for (float[] f : s.fingers.values()) {
+                      props[i] = new MotionEvent.PointerProperties();
+                      props[i].id = (int) f[2];
+                      props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+                      coords[i] = new MotionEvent.PointerCoords();
+                      coords[i].x = f[0];
+                      coords[i].y = f[1];
+                      coords[i].pressure = 1;
+                      coords[i].size = 1;
+                      i++;
+                  }
+                  MotionEvent e = MotionEvent.obtain(s.downTime, SystemClock.uptimeMillis(), action, n,
+                          props, coords, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                  try {
+                      inject.invoke(input, e, 0);
+                  } catch (Exception ex) {
+                      status = "Erro ao tocar: " + ex;
+                  }
+                  e.recycle();
+              }
+          }
+          EOF
+      - name: Compilar leitor
+        run: |
+          "$ANDROID_NDK_ROOT"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang -O2 -o src/main/jniLibs/arm64-v8a/libgrab.so grab.c
+      - name: Compilar app
+        run: |
+          gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeuMapeador2
+          path: build/outputs/apk/debug/*.apk
