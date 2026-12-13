@@ -1,0 +1,161 @@
+name: Gerar APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Criar o projeto
+        run: |
+          mkdir -p src/main/java/com/meumapeador
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MeuMapeador"
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.meumapeador'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.meumapeador'
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Meu Mapeador"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/meumapeador/MainActivity.java <<'EOF'
+          package com.meumapeador;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              private TextView devices, key, mouse;
+              private LinearLayout root;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 96, 48, 48);
+                  root.setFocusable(true);
+                  root.setFocusableInTouchMode(true);
+
+                  devices = text();
+                  key = text();
+                  mouse = text();
+                  key.setText("Aperte uma tecla");
+                  mouse.setText("Mexa o mouse");
+
+                  Button capture = new Button(this);
+                  capture.setText("Testar mira (ESC para soltar)");
+                  capture.setFocusable(false);
+                  capture.setOnClickListener(v -> {
+                      root.requestFocus();
+                      root.requestPointerCapture();
+                  });
+                  root.addView(capture);
+
+                  root.setOnCapturedPointerListener((v, e) -> {
+                      mouse.setText("Mira  X: " + e.getX() + "  Y: " + e.getY()
+                              + "\nBotoes: " + e.getButtonState());
+                      return true;
+                  });
+                  setContentView(root);
+                  root.requestFocus();
+              }
+
+              private TextView text() {
+                  TextView t = new TextView(this);
+                  t.setTextSize(20);
+                  t.setPadding(0, 24, 0, 24);
+                  root.addView(t);
+                  return t;
+              }
+
+              private void listDevices() {
+                  StringBuilder s = new StringBuilder("Conectados:\n");
+                  for (int id : InputDevice.getDeviceIds()) {
+                      InputDevice d = InputDevice.getDevice(id);
+                      if (d == null || d.isVirtual()) continue;
+                      boolean m = d.supportsSource(InputDevice.SOURCE_MOUSE);
+                      boolean k = d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+                      if (m || k) {
+                          s.append(m ? "Mouse: " : "Teclado: ").append(d.getName()).append("\n");
+                      }
+                  }
+                  devices.setText(s);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) listDevices();
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  listDevices();
+                  int code = e.getKeyCode();
+                  if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                      key.setText("Tecla: " + KeyEvent.keyCodeToString(code));
+                  }
+                  if (code == KeyEvent.KEYCODE_ESCAPE) {
+                      root.releasePointerCapture();
+                      return true;
+                  }
+                  if (code == KeyEvent.KEYCODE_BACK
+                          || code == KeyEvent.KEYCODE_VOLUME_UP
+                          || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                      return super.dispatchKeyEvent(e);
+                  }
+                  return true;
+              }
+          }
+          EOF
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeuMapeador
+          path: build/outputs/apk/debug/*.apk
